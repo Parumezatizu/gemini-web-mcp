@@ -131,11 +131,23 @@ To use CDP mode instead of the local persistent profile, add `"GEMINI_CDP_URL": 
 | `gemini_list_models` | List all models currently available in Gemini Web's model selector. |
 | `gemini_select_model` | Switch active model by substring (e.g. `neon`, `carbon`, `pro`, `flash`). |
 | `gemini_ask` | Send a prompt with optional `model`, `useDesktopCommander` (default `true`), `appMention`, `newChat`, `conversationUrl`, and `timeoutMs`. |
+| `gemini_ask_start` | Start a long-running prompt asynchronously (returns `jobId` immediately — avoids 60s–180s MCP client timeouts on heavy Carbon/Neon + `@Desktop Commander` tasks). |
+| `gemini_ask_poll` | Wait up to `waitMs` (max 55s) for a `gemini_ask_start` job and return its completed response or running status. |
 | `gemini_new_chat` | Start a new empty Gemini conversation. |
 | `gemini_list_chats` | List recent conversations from the sidebar. |
 | `gemini_open_chat` | Open a specific conversation by URL or ID. |
 | `gemini_get_history` | Read all user/model turns in the current conversation. |
 | `gemini_screenshot` | Save a PNG screenshot of the current Gemini Web page for debugging. |
+
+---
+
+## Standalone CLI Usage (Independent of Any MCP Client)
+
+You can also invoke Neon / Carbon + `@Desktop Commander` directly from any terminal or script without an MCP host:
+
+```bash
+node dist/index.js ask --model carbon --dc --timeout 600000 "Inspect the repo and summarize open issues"
+```
 
 ---
 

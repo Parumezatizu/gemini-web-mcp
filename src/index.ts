@@ -230,6 +230,83 @@ async function runMcpServer() {
   );
 
   server.tool(
+    "gemini_ask_start",
+    "Start a long-running Gemini Web prompt asynchronously (recommended for Carbon / Neon + @Desktop Commander tasks that can take 3-10 minutes). Returns a jobId immediately so MCP clients with 60s-180s tool timeouts never time out. Follow up with gemini_ask_poll.",
+    {
+      prompt: z.string().min(1).describe("The prompt text to send to Gemini Web."),
+      model: z
+        .string()
+        .optional()
+        .describe("Optional model to select before sending (e.g., 'neon', 'carbon')."),
+      useDesktopCommander: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("If true (default), prepends @Desktop Commander mention."),
+      appMention: z
+        .string()
+        .optional()
+        .describe("Optional custom app name to @mention instead of the default."),
+      newChat: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("If true, starts a fresh Gemini Web conversation before sending."),
+      conversationUrl: z
+        .string()
+        .optional()
+        .describe("Optional Gemini conversation URL or ID to resume before sending."),
+      timeoutMs: z
+        .number()
+        .int()
+        .min(10000)
+        .max(1200000)
+        .optional()
+        .describe("Maximum background wait time in ms (default 600000 = 10 minutes, max 20 minutes)."),
+    },
+    async (args) => {
+      try {
+        const started = await driver.startAsk({
+          prompt: args.prompt,
+          model: args.model,
+          useDesktopCommander: args.useDesktopCommander,
+          appMention: args.appMention,
+          newChat: args.newChat,
+          conversationUrl: args.conversationUrl,
+          timeoutMs: args.timeoutMs,
+        });
+        return jsonResult(started);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.tool(
+    "gemini_ask_poll",
+    "Wait up to waitMs (default 25000, max 55000 — safe for all MCP client timeouts) for a job started by gemini_ask_start and return either its completed response or current running status.",
+    {
+      jobId: z.string().min(1).describe("The jobId returned by gemini_ask_start."),
+      waitMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(55000)
+        .optional()
+        .default(25000)
+        .describe("How long to wait before returning if still running (ms, default 25000, max 55000)."),
+    },
+    async ({ jobId, waitMs }) => {
+      try {
+        const res = await driver.pollAsk(jobId, waitMs);
+        return jsonResult(res);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.tool(
     "gemini_new_chat",
     "Start a new empty conversation in Gemini Web.",
     {},
@@ -359,6 +436,69 @@ async function runImportCookiesCli(filePath: string) {
   }
 }
 
+async function runAskCli(argv: string[]) {
+  const config = loadConfig();
+  let model: string | undefined;
+  let useDesktopCommander = true;
+  let newChat = true;
+  let timeoutMs = 600_000;
+  let conversationUrl: string | undefined;
+  let jsonOutput = false;
+  const positional: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--model" && argv[i + 1]) {
+      model = argv[++i];
+    } else if (arg === "--no-dc") {
+      useDesktopCommander = false;
+    } else if (arg === "--dc") {
+      useDesktopCommander = true;
+    } else if (arg === "--reuse-chat") {
+      newChat = false;
+    } else if (arg === "--new-chat") {
+      newChat = true;
+    } else if (arg === "--chat" && argv[i + 1]) {
+      conversationUrl = argv[++i];
+      newChat = false;
+    } else if (arg === "--timeout" && argv[i + 1]) {
+      timeoutMs = Number(argv[++i]) || 600_000;
+    } else if (arg === "--json") {
+      jsonOutput = true;
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const prompt = positional.join(" ").trim();
+  if (!prompt) {
+    console.error(
+      'Usage: gemini-web-mcp ask [--model carbon|neon] [--dc|--no-dc] [--new-chat|--chat <id>] [--timeout <ms>] [--json] "<prompt>"'
+    );
+    process.exit(1);
+  }
+
+  const browser = new BrowserManager(config);
+  const driver = new GeminiWebDriver(browser, config);
+  try {
+    const result = await driver.ask({
+      prompt,
+      model,
+      useDesktopCommander,
+      newChat,
+      conversationUrl,
+      timeoutMs,
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(result.response);
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
 const subcommand = process.argv[2];
 if (subcommand === "login") {
   runInteractiveLogin(process.argv.slice(3)).catch((err) => {
@@ -372,6 +512,11 @@ if (subcommand === "login") {
     process.exit(1);
   }
   runImportCookiesCli(filePath).catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+} else if (subcommand === "ask") {
+  runAskCli(process.argv.slice(3)).catch((err) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
   });

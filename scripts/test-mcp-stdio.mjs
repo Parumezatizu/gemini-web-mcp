@@ -24,6 +24,8 @@ async function main() {
 
   const expected = [
     "gemini_ask",
+    "gemini_ask_poll",
+    "gemini_ask_start",
     "gemini_get_history",
     "gemini_import_cookies",
     "gemini_list_chats",

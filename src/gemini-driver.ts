@@ -45,6 +45,21 @@ export interface GeminiAskResult {
   timedOut: boolean;
 }
 
+export interface GeminiAsyncJob {
+  jobId: string;
+  status: "running" | "completed" | "error";
+  startedAt: number;
+  conversationUrl: string;
+  conversationId: string | null;
+  activeModel: string | null;
+  requestedModel?: string;
+  mentionApp?: string;
+  mentionStatus: "none" | "selected_from_menu" | "typed_plain";
+  result?: GeminiAskResult;
+  error?: string;
+  donePromise: Promise<void>;
+}
+
 export interface GeminiChatSummary {
   id: string;
   title: string;
@@ -150,6 +165,7 @@ export class GeminiWebDriver {
   private readonly browser: BrowserManager;
   private readonly config: GeminiMcpConfig;
   private readonly mutex = new AsyncMutex();
+  private readonly jobs = new Map<string, GeminiAsyncJob>();
 
   constructor(browser: BrowserManager, config: GeminiMcpConfig) {
     this.browser = browser;
@@ -767,6 +783,246 @@ export class GeminiWebDriver {
         timedOut,
       };
     });
+  }
+
+  /**
+   * Non-blocking start for long-running prompts (e.g. Carbon + @Desktop Commander)
+   * so MCP clients with 60s-180s tool timeouts never time out.
+   */
+  async startAsk(options: GeminiAskOptions): Promise<{
+    jobId: string;
+    status: "running";
+    conversationUrl: string;
+    conversationId: string | null;
+    activeModel: string | null;
+    mentionStatus: "none" | "selected_from_menu" | "typed_plain";
+  }> {
+    const jobId = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const startedAt = Date.now();
+    const timeoutMs = options.timeoutMs ?? 600_000; // 10 min default for async jobs
+    const stableMs = options.stableMs ?? this.config.stableMs;
+
+    // Acquire mutex for the send phase, then monitor completion until settled
+    let resolveStarted!: (meta: {
+      conversationUrl: string;
+      conversationId: string | null;
+      activeModel: string | null;
+      mentionApp?: string;
+      mentionStatus: "none" | "selected_from_menu" | "typed_plain";
+    }) => void;
+    let rejectStarted!: (err: unknown) => void;
+    const startedPromise = new Promise<{
+      conversationUrl: string;
+      conversationId: string | null;
+      activeModel: string | null;
+      mentionApp?: string;
+      mentionStatus: "none" | "selected_from_menu" | "typed_plain";
+    }>((res, rej) => {
+      resolveStarted = res;
+      rejectStarted = rej;
+    });
+
+    const job: GeminiAsyncJob = {
+      jobId,
+      status: "running",
+      startedAt,
+      conversationUrl: this.config.baseUrl,
+      conversationId: null,
+      activeModel: null,
+      requestedModel: options.model,
+      mentionStatus: "none",
+      donePromise: Promise.resolve(),
+    };
+    this.jobs.set(jobId, job);
+
+    job.donePromise = this.mutex.runExclusive(async () => {
+      try {
+        const page = await this.browser.ensurePage(true);
+
+        if (options.conversationUrl) {
+          const targetUrl = normalizeConversationUrl(options.conversationUrl, this.config.baseUrl);
+          if (page.url() !== targetUrl) {
+            await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+            await page.waitForTimeout(800);
+          }
+        } else if (options.newChat) {
+          await page.goto(this.config.baseUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+          await page.waitForTimeout(800);
+        }
+
+        const auth = await this.checkAuthenticated(page);
+        if (!auth.authenticated) {
+          throw new Error(auth.note || "Not authenticated to Gemini Web.");
+        }
+
+        let activeModel = await this.readActiveModelText(page);
+        if (options.model) {
+          activeModel = await this.selectModelOnPage(page, options.model);
+        }
+
+        const input = await this.findPromptInput(page, 8000);
+        if (!input) {
+          throw new Error("Could not find Gemini prompt input box.");
+        }
+
+        await input.click();
+        await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+        await page.keyboard.press("Backspace");
+        await page.waitForTimeout(100);
+
+        const before = await this.extractLatestResponse(page);
+        const beforeCount = before.count;
+
+        const useDC = options.useDesktopCommander ?? true;
+        const appName =
+          options.appMention?.trim() || (useDC ? this.config.defaultAppMention : "");
+        let mentionStatus: "none" | "selected_from_menu" | "typed_plain" = "none";
+
+        if (appName) {
+          mentionStatus = await this.insertAppMention(page, input, appName);
+        }
+
+        await this.insertMultilinePrompt(page, input, options.prompt, Boolean(appName));
+        await page.waitForTimeout(200);
+
+        const sendBtn = await this.findFirstVisible(page, SEND_BUTTON_SELECTORS);
+        if (sendBtn) {
+          await sendBtn.click();
+        } else {
+          await page.keyboard.press("Enter");
+        }
+
+        await page.waitForTimeout(1000);
+        const initialUrl = page.url();
+        job.conversationUrl = initialUrl;
+        job.conversationId = extractConversationId(initialUrl);
+        job.activeModel = activeModel;
+        job.mentionApp = appName || undefined;
+        job.mentionStatus = mentionStatus;
+
+        // Release caller immediately after submission!
+        resolveStarted({
+          conversationUrl: initialUrl,
+          conversationId: job.conversationId,
+          activeModel,
+          mentionApp: job.mentionApp,
+          mentionStatus,
+        });
+
+        // Background wait loop inside mutex until settled or timeout
+        const deadline = Date.now() + timeoutMs;
+        let seenNewResponse = false;
+        let lastText = "";
+        let lastChangeAt = Date.now();
+        let latestToolCalls: string[] = [];
+        let timedOut = false;
+
+        while (Date.now() < deadline) {
+          const generating = await this.isGenerating(page);
+          const snap = await this.extractLatestResponse(page);
+
+          if (snap.count > beforeCount) {
+            seenNewResponse = true;
+          }
+
+          if (seenNewResponse) {
+            latestToolCalls = snap.toolCalls;
+            if (snap.text !== lastText) {
+              lastText = snap.text;
+              lastChangeAt = Date.now();
+            }
+
+            if (generating || snap.isLoading) {
+              lastChangeAt = Date.now();
+            } else if (snap.text.length > 0 && Date.now() - lastChangeAt >= stableMs) {
+              break;
+            }
+          }
+
+          const curUrl = page.url();
+          if (curUrl.includes("/app/")) {
+            job.conversationUrl = curUrl;
+            job.conversationId = extractConversationId(curUrl);
+          }
+
+          await page.waitForTimeout(500);
+        }
+
+        if (Date.now() >= deadline) {
+          timedOut = true;
+        }
+
+        const finalSnap = await this.extractLatestResponse(page);
+        const finalUrl = page.url();
+        activeModel = (await this.readActiveModelText(page)) || activeModel;
+
+        job.conversationUrl = finalUrl;
+        job.conversationId = extractConversationId(finalUrl);
+        job.activeModel = activeModel;
+        job.status = "completed";
+        job.result = {
+          response: finalSnap.text || lastText,
+          conversationUrl: finalUrl,
+          conversationId: job.conversationId,
+          activeModel,
+          ...(options.model ? { requestedModel: options.model } : {}),
+          ...(appName ? { mentionApp: appName } : {}),
+          mentionStatus,
+          toolCallsDetected: finalSnap.toolCalls.length > 0 ? finalSnap.toolCalls : latestToolCalls,
+          elapsedMs: Date.now() - startedAt,
+          timedOut,
+        };
+      } catch (err) {
+        job.status = "error";
+        job.error = err instanceof Error ? err.message : String(err);
+        rejectStarted(err);
+      }
+    });
+
+    const meta = await startedPromise;
+    return {
+      jobId,
+      status: "running",
+      conversationUrl: meta.conversationUrl,
+      conversationId: meta.conversationId,
+      activeModel: meta.activeModel,
+      mentionStatus: meta.mentionStatus,
+    };
+  }
+
+  async pollAsk(jobId: string, waitMs = 25_000): Promise<{
+    jobId: string;
+    status: "running" | "completed" | "error";
+    elapsedMs: number;
+    conversationUrl: string;
+    conversationId: string | null;
+    activeModel: string | null;
+    result?: GeminiAskResult;
+    error?: string;
+  }> {
+    const job = this.jobs.get(jobId);
+    if (!job) {
+      throw new Error(`Unknown jobId: ${jobId}`);
+    }
+
+    if (job.status === "running" && waitMs > 0) {
+      const clampedWait = Math.min(Math.max(waitMs, 0), 55_000);
+      await Promise.race([
+        job.donePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, clampedWait)),
+      ]);
+    }
+
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      elapsedMs: Date.now() - job.startedAt,
+      conversationUrl: job.conversationUrl,
+      conversationId: job.conversationId,
+      activeModel: job.activeModel,
+      ...(job.result ? { result: job.result } : {}),
+      ...(job.error ? { error: job.error } : {}),
+    };
   }
 
   async newChat(): Promise<{ url: string; activeModel: string | null }> {
