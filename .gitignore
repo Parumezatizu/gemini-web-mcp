@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+.env
+profile/
+screenshots/
+cookies*.json
+storageState*.json

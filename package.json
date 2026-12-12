@@ -1,0 +1,26 @@
+{
+  "name": "gemini-web-mcp",
+  "version": "1.0.0",
+  "description": "MCP server to control Gemini Web (Neon/Carbon + @Desktop Commander) via Playwright / CDP for T3 Code",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "gemini-web-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node dist/index.js",
+    "test": "node --test dist/test/*.test.js",
+    "test:mcp": "node scripts/test-mcp-stdio.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "playwright": "^1.52.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}
